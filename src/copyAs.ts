@@ -6,18 +6,54 @@ interface QuickPickCopyFormat extends vscode.QuickPickItem {
 	label: CopyFormat;
 }
 
-export const copyAsFormats: { [K in CopyFormat]: (buffer: Uint8Array, filename: string) => void } =
-	{
-		[CopyFormat.HexOctets]: copyAsHexOctets,
-		[CopyFormat.Hex]: copyAsHex,
-		[CopyFormat.Literal]: copyAsLiteral,
-		[CopyFormat.Utf8]: copyAsText,
-		[CopyFormat.C]: copyAsC,
-		[CopyFormat.Go]: copyAsGo,
-		[CopyFormat.Java]: copyAsJava,
-		[CopyFormat.JSON]: copyAsJSON,
-		[CopyFormat.Base64]: copyAsBase64,
+/** A run of copied bytes: where it starts in the document, and how many bytes it has. */
+export interface CopiedRange {
+	offset: number;
+	length: number;
+}
+
+/**
+ * Formats copied bytes as text. The ranges split the buffer into the runs of a
+ * multi-range selection; without them, it's one run starting at offset 0.
+ */
+type CopyFormatter = (
+	buffer: Uint8Array,
+	filename: string,
+	ranges?: readonly CopiedRange[],
+) => string;
+
+/** Formats the bytes as text for each "Copy As" format. */
+export const copyAsFormatters: { [K in CopyFormat]: CopyFormatter } = {
+	[CopyFormat.HexOctets]: formatAsHexOctets,
+	[CopyFormat.Hex]: formatAsHex,
+	[CopyFormat.Literal]: formatAsLiteral,
+	[CopyFormat.Utf8]: formatAsText,
+	[CopyFormat.C]: formatAsC,
+	[CopyFormat.Go]: formatAsGo,
+	[CopyFormat.Java]: formatAsJava,
+	[CopyFormat.JSON]: formatAsJSON,
+	[CopyFormat.Base64]: formatAsBase64,
+	[CopyFormat.HexDump]: formatAsHexDump,
+};
+
+/** The text a hex editor last put on the clipboard, and the bytes it copied. */
+let lastCopy: { text: string; bytes: Uint8Array } | undefined;
+
+/** Gets the bytes a hex editor copied, if the text is what it put on the clipboard. */
+export const getCopiedBytes = (text: string): Uint8Array | undefined =>
+	lastCopy?.text === text ? lastCopy.bytes : undefined;
+
+/** Copies the bytes to the clipboard in each "Copy As" format. */
+export const copyAsFormats = {} as {
+	[K in CopyFormat]: (...args: Parameters<CopyFormatter>) => Promise<void>;
+};
+for (const format of Object.keys(copyAsFormatters) as CopyFormat[]) {
+	copyAsFormats[format] = async (buffer, filename, ranges) => {
+		const text = copyAsFormatters[format](buffer, filename, ranges);
+		await vscode.env.clipboard.writeText(text);
+		lastCopy = { text, bytes: buffer.slice() };
 	};
+}
 
 export const copyAs = async (messaging: ExtensionHostMessageHandler): Promise<void> => {
 	const formats: QuickPickCopyFormat[] = [
@@ -30,6 +66,7 @@ export const copyAs = async (messaging: ExtensionHostMessageHandler): Promise<vo
 		{ label: CopyFormat.Java },
 		{ label: CopyFormat.JSON },
 		{ label: CopyFormat.Base64 },
+		{ label: CopyFormat.HexDump },
 		{ label: "Configure HexEditor: Copy Type" as CopyFormat }
 	];
 
@@ -43,21 +80,19 @@ export const copyAs = async (messaging: ExtensionHostMessageHandler): Promise<vo
 	});
 };
 
-export function copyAsText(buffer: Uint8Array) {
-	vscode.env.clipboard.writeText(new TextDecoder().decode(buffer));
+function formatAsText(buffer: Uint8Array) {
+	return new TextDecoder().decode(buffer);
 }
 
-export function copyAsHexOctets(buffer: Uint8Array) {
-	const hexString = Array.from(buffer, (b) => b.toString(16).toUpperCase().padStart(2, "0")).join(" ")
-	vscode.env.clipboard.writeText(hexString)
+function formatAsHexOctets(buffer: Uint8Array) {
+	return Array.from(buffer, (b) => b.toString(16).toUpperCase().padStart(2, "0")).join(" ")
 }
 
-export function copyAsHex(buffer: Uint8Array) {
-	const hexString = Array.from(buffer, b => b.toString(16).padStart(2, "0")).join("");
-	vscode.env.clipboard.writeText(hexString);
+function formatAsHex(buffer: Uint8Array) {
+	return Array.from(buffer, b => b.toString(16).padStart(2, "0")).join("");
 }
 
-export function copyAsLiteral(buffer: Uint8Array) {
+function formatAsLiteral(buffer: Uint8Array) {
 	let encoded: string = "";
 	const hexString = Array.from(buffer, b => b.toString(16).padStart(2, "0")).join("");
 	const digits = hexString.match(/.{1,2}/g);
@@ -65,10 +100,10 @@ export function copyAsLiteral(buffer: Uint8Array) {
 		encoded = "\\x" + digits.join("\\x");
 	}
 
-	vscode.env.clipboard.writeText(encoded);
+	return encoded;
 }
 
-export function copyAsC(buffer: Uint8Array, filename: string) {
+function formatAsC(buffer: Uint8Array, filename: string) {
 	const len = buffer.length;
 	let content: string = `unsigned char ${filename}[${len}] =\n{`;
 
@@ -86,10 +121,10 @@ export function copyAsC(buffer: Uint8Array, filename: string) {
 		content = content.replace(/\n/g, "\r\n");
 	}
 
-	vscode.env.clipboard.writeText(content);
+	return content;
 }
 
-export function copyAsGo(buffer: Uint8Array, filename: string) {
+function formatAsGo(buffer: Uint8Array, filename: string) {
 	const len = buffer.length;
 	let content: string = `// ${filename} (${len} bytes)\n`;
 	content += `var ${filename} = []byte{`;
@@ -108,10 +143,10 @@ export function copyAsGo(buffer: Uint8Array, filename: string) {
 		content = content.replace(/\n/g, "\r\n");
 	}
 
-	vscode.env.clipboard.writeText(content);
+	return content;
 }
 
-export function copyAsJava(buffer: Uint8Array, filename: string) {
+function formatAsJava(buffer: Uint8Array, filename: string) {
 	const len = buffer.length;
 	let content: string = `byte ${filename}[] =\n{`;
 
@@ -129,13 +164,62 @@ export function copyAsJava(buffer: Uint8Array, filename: string) {
 		content = content.replace(/\n/g, "\r\n");
 	}
 
-	vscode.env.clipboard.writeText(content);
+	return content;
 }
 
-export function copyAsJSON(buffer: Uint8Array) {
-	vscode.env.clipboard.writeText(JSON.stringify(buffer));
+function formatAsJSON(buffer: Uint8Array) {
+	return JSON.stringify(Array.from(buffer));
 }
 
-export function copyAsBase64(buffer: Uint8Array) {
-	vscode.env.clipboard.writeText(base64.fromUint8Array(buffer));
+function formatAsBase64(buffer: Uint8Array) {
+	return base64.fromUint8Array(buffer);
+}
+
+const hexDumpBytesPerLine = 16;
+
+const formatHexDumpOffset = (offset: number) => offset.toString(16).padStart(8, "0");
+
+/**
+ * Formats the bytes like `hexdump -C -v`: lines with the offset, 16 bytes in
+ * two groups of 8, and the printable ASCII characters, then the offset after
+ * the last byte. Lines start at the offset of the copied bytes, as they do for
+ * `hexdump -C -v -s <offset> -n <length>`, and each range of a multi-range
+ * selection gets its own block.
+ */
+function formatAsHexDump(
+	buffer: Uint8Array,
+	_filename: string,
+	ranges: readonly CopiedRange[] = [{ offset: 0, length: buffer.length }],
+) {
+	const eol = typeof process !== "undefined" && process.platform === "win32" ? "\r\n" : "\n";
+	const blocks: string[] = [];
+	let start = 0;
+	for (const { offset, length } of ranges) {
+		const bytes = buffer.subarray(start, start + length);
+		start += length;
+		if (!bytes.length) {
+			continue;
+		}
+
+		let block = "";
+		for (let i = 0; i < bytes.length; i += hexDumpBytesPerLine) {
+			const line = bytes.subarray(i, i + hexDumpBytesPerLine);
+			let hex = "";
+			let ascii = "";
+			for (let j = 0; j < hexDumpBytesPerLine; j++) {
+				hex += j < line.length ? line[j].toString(16).padStart(2, "0") + " " : "   ";
+				if (j === hexDumpBytesPerLine / 2 - 1) {
+					hex += " ";
+				}
+			}
+			for (const byte of line) {
+				ascii += byte >= 0x20 && byte < 0x7f ? String.fromCharCode(byte) : ".";
+			}
+			block += `${formatHexDumpOffset(offset + i)}  ${hex} |${ascii}|${eol}`;
+		}
+		block += formatHexDumpOffset(offset + bytes.length) + eol;
+		blocks.push(block);
+	}
+
+	return blocks.join(eol);
 }
