@@ -3,6 +3,12 @@
 	flex-direction: column;
 	width: 100vw;
 	height: 100vh;
+	/*
+	 * Clip rather than hide wide rows, since an overflow: hidden element (or
+	 * html) can still be scrolled, for example to show a focused byte. That
+	 * would move the content without updating --scroll-left.
+	 */
+	overflow: clip;
 }
 
 :global(body) {
@@ -14,4 +20,12 @@
 :global(html) {
 	padding: 0;
 	overflow: hidden;
+}
+
+/* Native controls in popups and the Data Inspector use the theme's focus color, like VS Code's. */
+:global(input[type="checkbox"]:focus-visible),
+:global(input[type="radio"]:focus-visible),
+:global(a[role="button"]:focus-visible) {
+	outline: 1px solid var(--vscode-focusBorder);
+	outline-offset: 1px;
 }

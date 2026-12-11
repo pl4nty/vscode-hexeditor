@@ -24,20 +24,25 @@ export const enum MessageType {
 	PopDisplayedOffset,
 	DeleteAccepted,
 	TriggerCopyAs,
+	PasteResult,
+	GoToDifferenceRequest,
+	SetDisplayedOffset,
 	//#endregion
 	//#region from webview
 	ReadyRequest,
-	OpenDocument,
 	ReadRangeRequest,
 	MakeEdits,
 	RequestDeletes,
 	SearchRequest,
 	CancelSearch,
-	ClearDataInspector,
 	SetInspectByte,
 	UpdateEditorSettings,
 	DoPaste,
 	DoCopy,
+	RequestPaste,
+	EditorFocused,
+	GoToDifferenceResponse,
+	DisplayedOffsetChanged,
 	//#endregion
 }
 
@@ -58,16 +63,38 @@ export const enum InspectorLocation {
 	Sidebar = "sidebar",
 }
 
+/** Most bytes per row, matching the maximum of the `hexeditor.columnWidth` setting. */
+export const maxColumnWidth = 512;
+
+/** How bytes are colored by their value, from the `hexeditor.byteColors` setting. */
+export const enum ByteColors {
+	None = "none",
+	DimZeros = "dimZeros",
+	Categories = "categories",
+	Rainbow = "rainbow",
+}
+
+/** Sizes bytes can be grouped in, matching the values of the `hexeditor.bytesPerGroup` setting. */
+export const bytesPerGroupChoices: readonly number[] = [1, 2, 4, 8, 16];
+
 export interface IEditorSettings {
 	copyType: CopyFormat;
 	showDecodedText: boolean;
 	columnWidth: number;
+	/** Number of bytes shown together, with a gap between each group. */
+	bytesPerGroup: number;
 	inspectorType: InspectorLocation;
 	defaultEndianness: Endianness;
+	byteColors: ByteColors;
+	renderControlCharacters: boolean;
+	/** Encoding of the decoded text, one of `decodedTextEncodings` in media/editor/decodedText.ts. */
+	decodedTextEncoding: string;
 }
 
 export interface ICodeSettings {
 	scrollBeyondLastLine: boolean;
+	/** VS Code's `editor.accessibilitySupport` setting. */
+	accessibilitySupport?: "auto" | "on" | "off";
 }
 
 export interface ReadyResponseMessage {
@@ -83,6 +110,8 @@ export interface ReadyResponseMessage {
 	isLargeFile: boolean;
 	editMode: HexDocumentEditOp.Insert | HexDocumentEditOp.Replace;
 	decorators: HexDecorator[];
+	/** Whether the editor shows a side of the diff view. */
+	isDiff: boolean;
 }
 
 export interface SetEditModeMessage {
@@ -124,12 +153,20 @@ export interface ReloadMessage {
 	type: MessageType.ReloadFromDisk;
 }
 
+/** Why the extension host changed the edits, so the webview can tell screen reader users. */
+export const enum SetEditsReason {
+	Undo = "undo",
+	Redo = "redo",
+	Paste = "paste",
+}
+
 /** Sets the edits that should be applied to the document */
 export interface SetEditsMessage {
 	type: MessageType.SetEdits;
 	edits: ISerializedEdits;
 	replaceFileSize?: number | null;
 	appendOnly?: boolean;
+	reason?: SetEditsReason;
 }
 
 /** Sets the displayed offset. */
@@ -189,11 +226,28 @@ export const enum CopyFormat {
 	Java = "Java",
 	JSON = "JSON",
 	Base64 = "Base64",
+	HexDump = "Hex Dump",
 }
 
 export interface TriggerCopyAsMessage {
 	type: MessageType.TriggerCopyAs;
 	format: CopyFormat;
+}
+
+/** Selects and reveals the next or previous difference in the diff view. */
+export interface GoToDifferenceRequestMessage {
+	type: MessageType.GoToDifferenceRequest;
+	direction: 1 | -1;
+}
+
+/**
+ * Scrolls a side of the diff view to the displayed offset of the other side.
+ * Displayed offsets include the padding that lines up the sides, so they're
+ * the same on both sides, unlike file offsets.
+ */
+export interface SetDisplayedOffsetMessage {
+	type: MessageType.SetDisplayedOffset;
+	offset: number;
 }
 
 export type ToWebviewMessage =
@@ -210,11 +264,10 @@ export type ToWebviewMessage =
 	| PopDisplayedOffsetMessage
 	| StashDisplayedOffsetMessage
 	| DeleteAcceptedMessage
-	| TriggerCopyAsMessage;
-
-export interface OpenDocumentMessage {
-	type: MessageType.OpenDocument;
-}
+	| TriggerCopyAsMessage
+	| PasteResultMessage
+	| GoToDifferenceRequestMessage
+	| SetDisplayedOffsetMessage;
 
 export interface ReadRangeMessage {
 	type: MessageType.ReadRangeRequest;
@@ -242,14 +295,19 @@ export interface CancelSearchMessage {
 	type: MessageType.CancelSearch;
 }
 
-export interface ClearDataInspectorMessage {
-	type: MessageType.ClearDataInspector;
-}
-
 export interface SetInspectByteMessage {
 	type: MessageType.SetInspectByte;
-	offset: number;
+	/** Undefined if the focused cell isn't a byte of the file, such as padding in the diff view. */
+	offset: number | undefined;
+	/**
+	 * If set, the selected bytes from `offset` to `end` are inspected, rather
+	 * than the bytes from the focused byte at `offset`.
+	 */
+	end?: number;
 }
+
+/** Number of bytes the data inspectors read, enough for the widest inspected type (GUID). */
+export const dataInspectorLookahead = 16;
 
 export interface ReadyRequestMessage {
 	type: MessageType.ReadyRequest;
@@ -272,6 +330,28 @@ export interface PasteMessage {
 	mode: PasteMode;
 }
 
+/**
+ * Pastes clipboard text without asking how to decode it, if a hex editor just
+ * copied it from the bytes it decodes to by default. Answered with a
+ * {@link PasteResultMessage}.
+ */
+export interface RequestPasteMessage {
+	type: MessageType.RequestPaste;
+	offset: number;
+	text: string;
+	/** Whether the text is pasted into the decoded text, which the paste popup decodes it for. */
+	intoDecodedText: boolean;
+	/** The copy format, which the paste popup also decodes the text for. */
+	copyType: CopyFormat;
+	mode: PasteMode;
+}
+
+/** Whether a {@link RequestPasteMessage} pasted the text. */
+export interface PasteResultMessage {
+	type: MessageType.PasteResult;
+	pasted: boolean;
+}
+
 export interface CopyMessage {
 	type: MessageType.DoCopy;
 	selections: [from: number, to: number][];
@@ -281,15 +361,34 @@ export interface CopyMessage {
 export interface RequestDeletesMessage {
 	type: MessageType.RequestDeletes;
 	deletes: { start: number; end: number }[];
+	/** If set, the deleted bytes are first copied to the clipboard in this format (cut). */
+	copyFormat?: CopyFormat;
+}
+
+/** Notifies the host that the webview got focus. */
+export interface EditorFocusedMessage {
+	type: MessageType.EditorFocused;
+}
+
+export interface GoToDifferenceResponseMessage {
+	type: MessageType.GoToDifferenceResponse;
+	/** Index of the difference that was revealed, unless there are none. */
+	index: number | undefined;
+	/** Number of differences. */
+	count: number;
+}
+
+/** Notifies the host that a side of the diff view scrolled to the displayed offset. */
+export interface DisplayedOffsetChangedMessage {
+	type: MessageType.DisplayedOffsetChanged;
+	offset: number;
 }
 
 export type FromWebviewMessage =
-	| OpenDocumentMessage
 	| ReadRangeMessage
 	| MakeEditsMessage
 	| SearchRequestMessage
 	| CancelSearchMessage
-	| ClearDataInspectorMessage
 	| SetInspectByteMessage
 	| SetSelectedCountMessage
 	| SetHoveredByteMessage
@@ -297,7 +396,11 @@ export type FromWebviewMessage =
 	| UpdateEditorSettings
 	| PasteMessage
 	| CopyMessage
-	| RequestDeletesMessage;
+	| RequestDeletesMessage
+	| RequestPasteMessage
+	| EditorFocusedMessage
+	| GoToDifferenceResponseMessage
+	| DisplayedOffsetChangedMessage;
 
 export type ExtensionHostMessageHandler = MessageHandler<ToWebviewMessage, FromWebviewMessage>;
 export type WebviewMessageHandler = MessageHandler<FromWebviewMessage, ToWebviewMessage>;
